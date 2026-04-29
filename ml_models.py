@@ -1,6 +1,6 @@
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import LogisticRegression, LinearRegression
+from sklearn.linear_model import LinearRegression
 from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
 from sklearn.model_selection import train_test_split, cross_val_score
 from sklearn.preprocessing import StandardScaler
@@ -8,16 +8,19 @@ from sklearn.metrics import r2_score, mean_squared_error
 from sklearn.pipeline import Pipeline
 
 
-#FEATURES = ["COMP", "I_RD", "I_Train", "I_OrgCap", "VA_CP"]
-FEATURES = ["COMP", "I_RD_intang", "I_Train", "I_OrgCap", "VA_CP"]
-TARGET_PRODUCTIVITY = "labor_productivity"   # GO_CP / EMP
-TARGET_SOFT_DB = "I_Soft_DB"
+FEATURES = ["COMP", "I_RD_intang", "I_Train", "I_OrgCap", "I_Soft_DB"]
+TARGET_VAR_1 = "labor_productivity"   # GO_CP / EMP
+TARGET_VAR_2 = "VA_CP"
+
+# TODO: Generalized Additive Models
+# TODO: SHAP values
+
 
 
 def prepare_features(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    df[TARGET_PRODUCTIVITY] = df["GO_CP"] / df["EMP"].replace(0, np.nan)
-    cols = FEATURES + [TARGET_PRODUCTIVITY, TARGET_SOFT_DB]
+    df[TARGET_VAR_1] = df["GO_CP"] / df["EMP"].replace(0, np.nan)
+    cols = FEATURES + [TARGET_VAR_1, TARGET_VAR_2]
     df = df[cols].replace("NA", np.nan).replace([np.inf, -np.inf], np.nan).dropna()
     df[cols] = df[cols].astype(float)
     return df
@@ -57,6 +60,7 @@ def run_models(df: pd.DataFrame, target: str) -> pd.DataFrame:
 def feature_importance(df: pd.DataFrame, target: str) -> pd.DataFrame:
     data = prepare_features(df)
     X, y = data[FEATURES], data[target]
+    print(f'Number features: {X.shape[1]} for Number of Samples: {X.shape[0]}')
     rf = RandomForestRegressor(n_estimators=100, random_state=42)
     rf.fit(X, y)
     return pd.DataFrame({"feature": FEATURES, "importance": rf.feature_importances_}).sort_values("importance", ascending=False)

@@ -65,8 +65,9 @@ def merge_accounts(dataframes: dict[str, pd.DataFrame]) -> pd.DataFrame:
     df = df.merge(intangibles, on=MERGE_KEYS, how="inner", suffixes=("", "_intang"))
 
     if overlapping:
-        print(f"Overlapping columns resolved with '_intang' suffix: {sorted(overlapping)}")
+        print(f"Overlapping columns resolved with '_intang' suffix: {sorted(overlapping)}\n")
 
+    df.drop(columns=["Unnamed: 0_x", "Unnamed: 0"], inplace=True)
     return df
 
 
