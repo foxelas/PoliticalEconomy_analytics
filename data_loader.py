@@ -88,3 +88,116 @@ def filter_by_column(df: pd.DataFrame, column: str, values) -> pd.DataFrame:
     if not isinstance(values, list):
         values = [values]
     return df[df[column].isin(values)]
+
+
+# ---------------------------------------------------------------------------
+# Labour institutions, preprocessing and countries with enough data
+# ---------------------------------------------------------------------------
+
+INSTITUTIONS = ["employment_protection", "bargaining_coverage"]
+
+# names in the OECD files that differ from EUKLEMS
+OECD_NAMES = {"Czech Republic": "Czechia", "Slovak Republic": "Slovakia"}
+
+# sheet, first data row and column of each summary indicator (counted from 0)
+REGULAR, TEMP, TEMP_V4 = ("EPL dismissal regular workers", 6), ("EPL temporary workers V1-V3 ", 6), ("EPL temporary workers V4", 7)
+EPL_COLUMNS = {"EPR_V1": (REGULAR, 2), "EPR_V3": (REGULAR, 3), "EPR_V4": (REGULAR, 4),
+               "EPC_V2": (REGULAR, 5), "EPC_V4": (REGULAR, 6),
+               "EPRC_V2": (REGULAR, 7), "EPRC_V3": (REGULAR, 8), "EPRC_V4": (REGULAR, 9),
+               "EPT_V1": (TEMP, 2), "EPT_V3": (TEMP, 3), "EPT_V4": (TEMP_V4, 2)}
+
+
+def country_year(country, year, value, name: str, countries: dict) -> pd.DataFrame:
+    """One row per country and year, without missing values. countries: {EUKLEMS code: country name}."""
+    codes = {country_name: code for code, country_name in countries.items()}
+    geo = country.astype(str).str.strip().replace(OECD_NAMES).map(codes)
+    out = pd.DataFrame({"geo_code": geo, "year": pd.to_numeric(year, errors="coerce"),
+                        name: pd.to_numeric(value, errors="coerce")}).dropna()
+    assert not out.duplicated(["geo_code", "year"]).any()
+    return out
+
+
+def load_epl(path: str, indicator: str, countries: dict) -> pd.DataFrame:
+    """OECD employment protection. indicator is one name from EPL_COLUMNS."""
+    (sheet, first_row), column = EPL_COLUMNS[indicator]
+    t = pd.read_excel(path, sheet_name=sheet, header=None).iloc[first_row:]
+    return country_year(t[0], t[1], t[column], "employment_protection", countries)
+
+
+def load_coverage(path: str, indicator: str, countries: dict) -> pd.DataFrame:
+    """OECD/AIAS ICTWSS v2.1 bargaining coverage. indicator is a column of the sheet."""
+    t = pd.read_excel(path, sheet_name="G. Collective Bargaining", header=None)
+    header = next(i for i in range(20) if "ISO" in t.iloc[i].astype(str).str.strip().values)
+    t.columns = t.iloc[header].astype(str).str.strip()
+    t = t.iloc[header + 1:]
+    return country_year(t["Country"], t["Year"], t[indicator], "bargaining_coverage", countries)
+
+
+def add_institutions(df: pd.DataFrame, epl: pd.DataFrame, coverage: pd.DataFrame) -> pd.DataFrame:
+    """Add both indicators by country and year. The number of rows does not change."""
+    key = ["geo_code", "year"]
+    out = df.merge(epl, on=key, how="left").merge(coverage, on=key, how="left")
+    assert len(out) == len(df)
+    return out
+
+
+def correct_us(df: pd.DataFrame, indexes: list, base_year: int) -> pd.DataFrame:
+    """US only: EMPE from persons to thousands, and price indexes from 2017 = 100 to base_year = 100."""
+    df = df.copy()
+    us = df["geo_code"] == "US"
+    df.loc[us, "EMPE"] = df.loc[us, "EMPE"] / 1000
+    base = df[us & (df["year"] == base_year)].set_index("nace_r2_code")[indexes]
+    for c in indexes:
+        df.loc[us, c] = df.loc[us, c] / df.loc[us, "nace_r2_code"].map(base[c]) * 100
+    return df
+
+
+def completeness(df: pd.DataFrame, columns: list, sectors: list) -> pd.Series:
+    """Share of rows (sector and year) per country with a value in every column, in %."""
+    d = df[df["nace_r2_code"].isin(sectors)]
+    return d[columns].notna().all(axis=1).groupby(d["geo_code"]).mean().mul(100).round(1)
+
+
+def preprocess(df: pd.DataFrame, columns: list, by: list):
+    """
+    Cleans every series (one column, one group of `by`, ordered by year) in three steps:
+      1. all zero      a series with only zeros counts as empty
+      2. edge zeros    zeros before the first or after the last non-zero value count as missing
+      3. interpolated  missing values between two known years are filled linearly
+    Infinite values count as missing. Returns the clean data and a table with every changed value.
+    """
+    df = df.sort_values(by + ["year"]).reset_index(drop=True)
+    assert not df.duplicated(by + ["year"]).any()
+    keys = [df[b] for b in by]
+    changes = []
+
+    def edges(s):
+        known = (s.notna() & (s != 0)).to_numpy().nonzero()[0]
+        inside = pd.Series(False, index=s.index)
+        if len(known):
+            inside.iloc[known[0]:known[-1] + 1] = True
+        return s.where(inside | (s != 0))
+
+    for c in columns:
+        def record(step, new):
+            old = df[c]
+            changed = ~((old == new) | (old.isna() & new.isna()))
+            changes.append(df.loc[changed, by + ["year"]].assign(variable=c, step=step, before=old[changed], after=new[changed]))
+            df[c] = new
+
+        df[c] = df[c].astype(float)
+        record("infinite", df[c].where(df[c].abs() != float("inf")))
+        only_zeros = df[c].fillna(0).eq(0).groupby(keys).transform("all")
+        record("all zero", df[c].mask(only_zeros))
+        record("edge zeros", df[c].groupby(keys).transform(edges))
+        record("interpolated", df[c].groupby(keys).transform(lambda s: s.interpolate(limit_area="inside")))
+
+    return df, pd.concat(changes, ignore_index=True)
+
+
+def summarise_changes(changes: pd.DataFrame) -> pd.DataFrame:
+    """Number of changed values and the country codes (with counts), per step and variable."""
+    def codes(g):
+        return ", ".join(f"{code} ({n})" for code, n in g.value_counts().sort_index().items())
+    out = changes.groupby(["step", "variable"], sort=False)["geo_code"].agg(["size", codes])
+    return out.set_axis(["values", "countries"], axis=1).reset_index()
