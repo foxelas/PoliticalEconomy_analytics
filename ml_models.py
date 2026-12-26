@@ -240,6 +240,18 @@ def experiment_data(df: pd.DataFrame, features: list, target: str) -> pd.DataFra
 SHORT = {"Linear Regression": "LR", "Random Forest": "RF", "Gradient Boosting": "GB"}
 
 
+def x_statistics(df: pd.DataFrame, sectors: dict, features: list, target: str) -> pd.DataFrame:
+    """Median and range of each X variable, on the rows used in the models: after the preprocessing, and after
+    the scaler step of the ML models. The scaler is simulated as in fit_sector(): one sector at a time, all its
+    countries and years together. The median, min and max are then taken over all sectors."""
+    df = df[df["nace_r2_code"].isin(sectors)]
+    X = experiment_data(df, features, target)[features]
+    scaled = pd.concat([pd.DataFrame(StandardScaler().fit_transform(rows), rows.index, features)
+                        for _, rows in X.groupby(df.loc[X.index, "nace_r2_code"])])
+    parts = {"after preprocessing": X, "after scaling (input of the ML models)": scaled}
+    return pd.concat({name: x.agg(["median", "min", "max"]).T for name, x in parts.items()}, axis=1).round(2)
+
+
 def fit_sector(data: pd.DataFrame, features: list, target: str) -> list:
     """Fits every ML model on one sector.
     RMSE: on rows the model has not seen (5 folds, each row is tested once). error: RMSE / std of y.
@@ -295,7 +307,7 @@ def plot_assumption(results: dict, title: str):
     for ax, (numbers, shades, c, vmin, heading, label) in zip(axes, panels):
         image = ax.imshow(shades.to_numpy(), cmap=c, vmin=vmin, vmax=1, aspect="auto")
         ax.set_title(heading, fontsize=11)
-        ax.set_xticks(range(numbers.shape[1]), numbers.columns.str.replace(" (2020=100)", ""), rotation=-30, ha="left")
+        ax.set_xticks(range(numbers.shape[1]), numbers.columns.str.replace(r" \(\d{4}=100\)", "", regex=True), rotation=-30, ha="left")
         ax.set_yticks(range(len(table)), [f"{k}  {n if len(n) <= 42 else n[:40] + '...'}" for k, n in sectors.items()])
         ax.set_xticks(np.arange(-0.5, numbers.shape[1]), minor=True)
         ax.set_yticks(np.arange(-0.5, len(table)), minor=True)

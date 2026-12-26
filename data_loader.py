@@ -141,14 +141,28 @@ def add_institutions(df: pd.DataFrame, epl: pd.DataFrame, coverage: pd.DataFrame
     return out
 
 
-def correct_us(df: pd.DataFrame, indexes: list, base_year: int) -> pd.DataFrame:
-    """US only: EMPE from persons to thousands, and price indexes from 2017 = 100 to base_year = 100."""
+def correct_us(df: pd.DataFrame) -> pd.DataFrame:
+    """US only: EMPE from persons to thousands, as in the other countries."""
     df = df.copy()
     us = df["geo_code"] == "US"
     df.loc[us, "EMPE"] = df.loc[us, "EMPE"] / 1000
-    base = df[us & (df["year"] == base_year)].set_index("nace_r2_code")[indexes]
-    for c in indexes:
-        df.loc[us, c] = df.loc[us, c] / df.loc[us, "nace_r2_code"].map(base[c]) * 100
+    return df
+
+
+def correct_france(df: pd.DataFrame, accounts: pd.DataFrame) -> pd.DataFrame:
+    """
+    France only: the R&D price index (Ip_RD) of finance (K) and real estate (L), 2020 = 100.
+    In 2000-2019 part of the R&D of K in previous year's prices (Ipyp_RD) is published under L.
+    Together the two sectors are right, so both get the yearly price change of K and L together:
+    I_RD / Ipyp_RD. accounts: the merged EUKLEMS data with these two columns.
+    """
+    df = df.copy()
+    pair = accounts[(accounts["geo_code"] == "FR") & accounts["nace_r2_code"].isin(["K", "L"])]
+    total = pair.groupby("year")[["I_RD", "Ipyp_RD"]].sum().sort_index()
+    index = (total["I_RD"] / total["Ipyp_RD"]).cumprod()
+    index = index / index[2020] * 100
+    rows = (df["geo_code"] == "FR") & df["nace_r2_code"].isin(["K", "L"])
+    df.loc[rows, "Ip_RD"] = df.loc[rows, "year"].map(index)
     return df
 
 
@@ -199,6 +213,33 @@ def preprocess(df: pd.DataFrame, columns: list, by: list):
         record("interpolated", df[c].groupby(keys).transform(lambda s: s.interpolate(limit_area="inside")))
 
     return df, pd.concat(changes, ignore_index=True)
+
+
+def cut_extremes(df: pd.DataFrame, columns: list, countries: list, limit: float):
+    """
+    Cuts extreme values back to a limit, per sector and column, over all `countries` and years together:
+      lower limit = 1st quartile - limit x IQR, upper limit = 3rd quartile + limit x IQR
+    IQR = 3rd - 1st quartile. No row is removed. Returns the data and a table with every changed value.
+    """
+    df = df.copy()
+    used = df[df["geo_code"].isin(countries)]
+    changes = []
+    for c in columns:
+        values = used.groupby("nace_r2_code")[c]
+        q1, q3 = values.transform("quantile", 0.25), values.transform("quantile", 0.75)
+        new = used[c].clip(q1 - limit * (q3 - q1), q3 + limit * (q3 - q1))
+        changed = used[c].notna() & (new != used[c])
+        changes.append(used.loc[changed, ["geo_code", "nace_r2_code", "year"]].assign(
+            variable=c, step="extreme cut", before=used.loc[changed, c], after=new[changed]))
+        df.loc[used.index, c] = new
+    return df, pd.concat(changes, ignore_index=True)
+
+
+def summarise_cuts(cuts: pd.DataFrame) -> pd.DataFrame:
+    """One row per series that was cut: number of values, years, range before and value after."""
+    return cuts.groupby(["variable", "nace_r2_code", "geo_code"]).agg(
+        values=("year", "size"), first_year=("year", "min"), last_year=("year", "max"),
+        before_min=("before", "min"), before_max=("before", "max"), after=("after", "first")).round(1).reset_index()
 
 
 def summarise_changes(changes: pd.DataFrame) -> pd.DataFrame:
