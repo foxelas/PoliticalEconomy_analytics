@@ -282,9 +282,9 @@ def run_assumption(df: pd.DataFrame, sectors: dict, features: list, target: str)
     return {"fits": fits, "best": summary.index[0], "summary": summary.round(2), "sectors": sectors, "features": features}
 
 
-def plot_assumption(results: dict, title: str):
+def plot_assumption(results: dict, title: str, path=None):
     """Shows how often each ML model is best, then the heatmap of the best one.
-    One row per sector: its error, then the importance of each feature."""
+    One row per sector: its error, then the importance of each feature. With a path, the heatmap is also saved there."""
     display(results["summary"])
     fits, sectors, features, best = results["fits"], results["sectors"], results["features"], results["best"]
     table = fits[fits["ML model"] == best].set_index("code").loc[list(sectors)]
@@ -320,6 +320,8 @@ def plot_assumption(results: dict, title: str):
             ax.text(j, i, form(value), ha="center", va="center", fontsize=8, color="white" if dark else "#191919")
         fig.colorbar(image, ax=axes, shrink=0.6, label=label, extend="max" if ax is axes[0] else "neither")
     fig.suptitle(f"{title}\nAll countries together: {best}", fontsize=13)
+    if path:
+        fig.savefig(path, dpi=300, bbox_inches="tight", facecolor="white")
     plt.show()
     plt.close(fig)
 
