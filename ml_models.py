@@ -237,15 +237,13 @@ def experiment_data(df: pd.DataFrame, features: list, target: str) -> pd.DataFra
     return df[features + [target]].replace([np.inf, -np.inf], np.nan).dropna().astype(float)
 
 
-MIN_ROWS = 15          # sectors with fewer complete rows are not fitted
-ALL = "All countries together"
 SHORT = {"Linear Regression": "LR", "Random Forest": "RF", "Gradient Boosting": "GB"}
 
 
 def fit_sector(data: pd.DataFrame, features: list, target: str) -> list:
     """Fits every ML model on one sector.
     RMSE: on rows the model has not seen (5 folds, each row is tested once). error: RMSE / std of y.
-    Importance: LR coefficients or RF/GB feature_importances_, fitted on all rows. Empty if the feature never changes."""
+    Importance: LR coefficients or RF/GB feature_importances_, fitted on all rows."""
     X, y = data[features].to_numpy(), data[target].to_numpy()
     folds = KFold(5, shuffle=True, random_state=42)
     rows = []
@@ -254,53 +252,30 @@ def fit_sector(data: pd.DataFrame, features: list, target: str) -> list:
         model = pipeline.fit(X, y).named_steps["model"]
         importance = model.coef_ if name == "Linear Regression" else model.feature_importances_
         rows.append({"ML model": name, "rows": len(y), "RMSE": rmse, "error": rmse / y.std(),
-                     **dict(zip(features, np.where(np.ptp(X, axis=0) == 0, np.nan, importance)))})
+                     **dict(zip(features, importance))})
     return rows
 
 
 def run_assumption(df: pd.DataFrame, sectors: dict, features: list, target: str) -> dict:
-    """Runs fit_sector() for each country and for all countries together.
-    The best ML model of a country is the one with the lowest RMSE in most sectors (ties: best average rank)."""
-    names = {**dict(df[["geo_code", "geo_name"]].drop_duplicates().values), ALL: ALL}
-    jobs = []
-    for country in names:
-        part = df if country == ALL else df[df["geo_code"] == country]
-        for code in sectors:
-            data = experiment_data(part[part["nace_r2_code"] == code], features, target)
-            if len(data) >= MIN_ROWS:
-                jobs.append((country, code, data))
-    fitted = Parallel(n_jobs=-1)(delayed(fit_sector)(data, features, target) for _, _, data in jobs)
-    fits = pd.DataFrame([{"country": country, "code": code, **row}
-                         for (country, code, _), rows in zip(jobs, fitted) for row in rows])
-
-    fits["rank"] = fits.groupby(["country", "code"])["RMSE"].rank(method="min")
-    ranks = fits.assign(win=fits["rank"] == 1).groupby(["country", "ML model"]).agg(wins=("win", "sum"), rank=("rank", "mean"))
-    best = ranks.sort_values(["wins", "rank"], ascending=[False, True]).groupby("country").head(1).reset_index()
-    best = best.set_index("country")["ML model"]
-
-    table = ranks.unstack("ML model").reindex(names)
-    summary = pd.DataFrame({"country": pd.Series(names), "sectors": fits.groupby("country")["code"].nunique()})
-    for name, short in SHORT.items():
-        summary[f"{short} best in"] = table[("wins", name)].astype(int)
-    for name, short in SHORT.items():
-        summary[f"{short} average rank"] = table[("rank", name)].round(2)
-    summary["used"] = best.map(SHORT)
-    return {"fits": fits, "best": best, "summary": summary.loc[list(names)].reset_index(drop=True),
-            "names": names, "sectors": sectors, "features": features}
+    """Runs fit_sector() for each sector, all countries together.
+    The best ML model is the one with the lowest RMSE in most sectors (ties: best average rank)."""
+    fitted = Parallel(n_jobs=-1)(
+        delayed(fit_sector)(experiment_data(df[df["nace_r2_code"] == code], features, target), features, target)
+        for code in sectors)
+    fits = pd.DataFrame([{"code": code, **row} for code, rows in zip(sectors, fitted) for row in rows])
+    fits["rank"] = fits.groupby("code")["RMSE"].rank(method="min")
+    summary = fits.assign(win=fits["rank"] == 1).groupby("ML model").agg(
+        **{"best in (sectors)": ("win", "sum"), "average rank": ("rank", "mean"), "median error": ("error", "median")})
+    summary = summary.sort_values(["best in (sectors)", "average rank"], ascending=[False, True])
+    return {"fits": fits, "best": summary.index[0], "summary": summary.round(2), "sectors": sectors, "features": features}
 
 
 def plot_assumption(results: dict, title: str):
-    """Shows how often each ML model is best, then the heatmap of each country and of all countries together."""
+    """Shows how often each ML model is best, then the heatmap of the best one.
+    One row per sector: its error, then the importance of each feature."""
     display(results["summary"])
-    for country in results["names"]:
-        plot_importance(results, country, title)
-
-
-def plot_importance(results: dict, country: str, title: str):
-    """Heatmap of the best ML model of one country, one row per sector: its error, then the importance of each feature."""
-    fits, sectors, features, best = results["fits"], results["sectors"], results["features"], results["best"][country]
-    table = fits[(fits["country"] == country) & (fits["ML model"] == best)].set_index("code").reindex(list(sectors))
-    fitted = table["rows"].notna().to_numpy()
+    fits, sectors, features, best = results["fits"], results["sectors"], results["features"], results["best"]
+    table = fits[fits["ML model"] == best].set_index("code").loc[list(sectors)]
     error, importance = table[["error"]].astype(float), table[features].astype(float)
 
     errors = LinearSegmentedColormap.from_list("errors", ["#fff6ec", "#f5a55b", "#a8480c"])
@@ -312,8 +287,6 @@ def plot_importance(results: dict, country: str, title: str):
         colours = importance
         cmap, low = LinearSegmentedColormap.from_list("importance", ["#f4f8fd", "#86b6ef", "#2a78d6", "#0d366b"]), 0
         name, scale = f"{SHORT[best]} importance (each row adds up to 1)", "importance"
-    for c in (errors, cmap):
-        c.set_bad("#d9d9d9")
     form = lambda v: f"{v:.2f}" if abs(v) >= 0.1 or abs(v) < 1e-12 else f"{v:.1g}"
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 0.36 * len(table) + 2.6), sharey=True, layout="constrained",
@@ -322,7 +295,7 @@ def plot_importance(results: dict, country: str, title: str):
     for ax, (numbers, shades, c, vmin, heading, label) in zip(axes, panels):
         image = ax.imshow(shades.to_numpy(), cmap=c, vmin=vmin, vmax=1, aspect="auto")
         ax.set_title(heading, fontsize=11)
-        ax.set_xticks(range(numbers.shape[1]), numbers.columns, rotation=-30, ha="left")
+        ax.set_xticks(range(numbers.shape[1]), numbers.columns.str.replace(" (2020=100)", ""), rotation=-30, ha="left")
         ax.set_yticks(range(len(table)), [f"{k}  {n if len(n) <= 42 else n[:40] + '...'}" for k, n in sectors.items()])
         ax.set_xticks(np.arange(-0.5, numbers.shape[1]), minor=True)
         ax.set_yticks(np.arange(-0.5, len(table)), minor=True)
@@ -330,14 +303,11 @@ def plot_importance(results: dict, country: str, title: str):
         ax.tick_params(which="both", length=0)
         ax.spines[:].set_visible(False)
         for (i, j), value in np.ndenumerate(numbers.to_numpy()):
-            if np.isfinite(value):
-                red, green, blue, _ = c(image.norm(shades.iat[i, j]))
-                dark = 0.299 * red + 0.587 * green + 0.114 * blue < 0.55
-                ax.text(j, i, form(value), ha="center", va="center", fontsize=8, color="white" if dark else "#191919")
-            else:
-                ax.text(j, i, "constant" if fitted[i] else "few rows", ha="center", va="center", fontsize=7, color="#555555")
+            red, green, blue, _ = c(image.norm(shades.iat[i, j]))
+            dark = 0.299 * red + 0.587 * green + 0.114 * blue < 0.55
+            ax.text(j, i, form(value), ha="center", va="center", fontsize=8, color="white" if dark else "#191919")
         fig.colorbar(image, ax=axes, shrink=0.6, label=label, extend="max" if ax is axes[0] else "neither")
-    fig.suptitle(f"{title}\n{results['names'][country]}: {best}", fontsize=13)
+    fig.suptitle(f"{title}\nAll countries together: {best}", fontsize=13)
     plt.show()
     plt.close(fig)
 

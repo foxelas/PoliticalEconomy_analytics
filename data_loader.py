@@ -152,6 +152,12 @@ def correct_us(df: pd.DataFrame, indexes: list, base_year: int) -> pd.DataFrame:
     return df
 
 
+def to_index(df: pd.DataFrame, column: str, by: list, base_year: int) -> pd.Series:
+    """Scales each series to base_year = 100. Empty if the base year is missing or not positive."""
+    base = df[column].where(df["year"] == base_year).groupby([df[c] for c in by]).transform("max")
+    return df[column] / base.where(base > 0) * 100
+
+
 def completeness(df: pd.DataFrame, columns: list, sectors: list) -> pd.Series:
     """Share of rows (sector and year) per country with a value in every column, in %."""
     d = df[df["nace_r2_code"].isin(sectors)]
